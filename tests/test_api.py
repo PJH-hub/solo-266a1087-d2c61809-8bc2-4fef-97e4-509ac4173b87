@@ -96,6 +96,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             programs=(Program("1", 0), Program("2", 0)),
             max_pending=5,
             listen_host="127.0.0.1",
+            registration_port=0,
+            code_ttl=30.0,
         )
         self.app = create_app(self.settings)
         self.lifespan = self.app.router.lifespan_context(self.app)
@@ -212,6 +214,124 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             {"id": "bad", "port": 1234, "interval": 0, "host": "no-such-host.invalid"},
         )
         self.assertEqual(status, 422, body)
+
+    async def test_code_rebind_flow_over_http_and_udp(self) -> None:
+        fwd = self.app.state.forwarder
+        reg_port = fwd.bound_registration_port()
+        self.assertNotEqual(reg_port, 0)
+
+        # Health reports the registration port.
+        status, body = await _request(self.app, "GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["registration_port"], reg_port)
+
+        # Issuing a code for an unknown terminal is a 404.
+        status, _ = await _request(self.app, "POST", "/terminals/ghost/codes")
+        self.assertEqual(status, 404)
+
+        status, _ = await self._register("t1", self.receiver_ports[0], "1")
+        self.assertEqual(status, 201)
+
+        status, body = await _request(self.app, "POST", "/terminals/t1/codes")
+        self.assertEqual(status, 201, body)
+        code = body["code"]
+        self.assertEqual(body["ttl"], 30.0)
+        self.assertEqual(body["registration_port"], reg_port)
+        self.assertEqual(len(code), 32)
+        int(code, 16)  # hex text
+
+        loop = asyncio.get_running_loop()
+        # The terminal's post-redial socket: a fresh ephemeral port that sends
+        # the code; its source address becomes the new delivery address.
+        new_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        new_sock.setblocking(False)
+        new_sock.bind(("127.0.0.1", 0))
+        self.addCleanup(new_sock.close)
+        new_port = new_sock.getsockname()[1]
+
+        await loop.sock_sendto(
+            new_sock, code.encode(), ("127.0.0.1", reg_port)
+        )
+        terminal = fwd.get("t1")
+
+        async def rebound():
+            return terminal.address == ("127.0.0.1", new_port)
+
+        await asyncio.wait_for(_wait_until(rebound), timeout=2.0)
+
+        status, body = await _request(self.app, "GET", "/terminals/t1")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["address"], f"127.0.0.1:{new_port}")
+        self.assertEqual(body["rebinds"], 1)
+        self.assertIsNone(body["code_remaining"])
+        self.assertEqual(body["egress"], "registration")
+
+        # Traffic now flows to the new socket, whose source address was taken
+        # from the code datagram.
+        await self._send_ingest("1", b"post-rebind")
+        loop = asyncio.get_running_loop()
+        data, _ = await asyncio.wait_for(
+            loop.sock_recvfrom(new_sock, 65535), timeout=2.0
+        )
+        self.assertEqual(data, b"post-rebind")
+        # And nothing lands on the original registered receiver.
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(self.receivers[0].queue.get(), 0.15)
+
+        # Replaying the spent code cannot rebind again.
+        third = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        third.setblocking(False)
+        third.bind(("127.0.0.1", 0))
+        self.addCleanup(third.close)
+        await loop.sock_sendto(third, code.encode(), ("127.0.0.1", reg_port))
+        await asyncio.sleep(0.1)
+        self.assertEqual(terminal.rebinds, 1)
+        self.assertEqual(terminal.address, ("127.0.0.1", new_port))
+
+    async def test_issuing_new_code_voids_the_old_one(self) -> None:
+        fwd = self.app.state.forwarder
+        reg_port = fwd.bound_registration_port()
+        await self._register("t1", self.receiver_ports[0], "1")
+        loop = asyncio.get_running_loop()
+
+        status, first = await _request(self.app, "POST", "/terminals/t1/codes")
+        self.assertEqual(status, 201)
+        status, second = await _request(self.app, "POST", "/terminals/t1/codes")
+        self.assertEqual(status, 201)
+        self.assertNotEqual(first["code"], second["code"])
+
+        new_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        new_sock.setblocking(False)
+        new_sock.bind(("127.0.0.1", 0))
+        self.addCleanup(new_sock.close)
+        new_port = new_sock.getsockname()[1]
+
+        # The old code, even if delivered promptly, is superseded.
+        await loop.sock_sendto(
+            new_sock, first["code"].encode(), ("127.0.0.1", reg_port)
+        )
+        await asyncio.sleep(0.1)
+        terminal = fwd.get("t1")
+        self.assertEqual(terminal.rebinds, 0)
+        self.assertEqual(terminal.address, ("127.0.0.1", self.receiver_ports[0]))
+
+        # The fresh code still works (re-sent from the same new socket).
+        await loop.sock_sendto(
+            new_sock, second["code"].encode(), ("127.0.0.1", reg_port)
+        )
+
+        async def rebound():
+            return terminal.rebinds == 1
+
+        await asyncio.wait_for(_wait_until(rebound), timeout=2.0)
+        self.assertEqual(terminal.address, ("127.0.0.1", new_port))
+
+
+async def _wait_until(predicate, interval: float = 0.01):
+    while True:
+        if predicate():
+            return
+        await asyncio.sleep(interval)
 
 
 if __name__ == "__main__":

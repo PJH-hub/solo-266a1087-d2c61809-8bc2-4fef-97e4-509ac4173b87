@@ -6,11 +6,14 @@ services:
     environment:
       PROGRAM_1_PORT: "50001"
       PROGRAM_2_PORT: "50002"
+      REGISTRATION_PORT: "50003"
+      CODE_TTL: "30"
       MAX_PENDING: "100"
       LISTEN_HOST: "0.0.0.0"
     ports:
       - "50001:50001/udp"
       - "50002:50002/udp"
+      - "50003:50003/udp"
       - "8080:8080/tcp"
     healthcheck:
       test:

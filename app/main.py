@@ -43,6 +43,15 @@ class ProgramSwitch(BaseModel):
     program: str = Field(..., min_length=1)
 
 
+class CodeIssued(BaseModel):
+    code: str
+    ttl: float = Field(
+        ..., description="seconds within which the code must be sent over UDP"
+    )
+    registration_port: int
+    registration_host: str
+
+
 class ProgramInfo(BaseModel):
     id: str
     port: int
@@ -58,6 +67,9 @@ class TerminalInfo(BaseModel):
     dropped_overflow: int
     dropped_stale: int
     failures: int
+    rebinds: int
+    code_remaining: Optional[float]
+    egress: str
 
 
 class TerminalsInfo(BaseModel):
@@ -92,7 +104,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict:
-        return {"status": "ok", "max_pending": resolved.max_pending}
+        return {
+            "status": "ok",
+            "max_pending": resolved.max_pending,
+            "registration_port": forwarder.bound_registration_port(),
+        }
 
     @app.get("/programs", response_model=list[ProgramInfo])
     async def programs() -> list[ProgramInfo]:
@@ -168,6 +184,32 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         removed = await forwarder.unregister(terminal_id)
         if not removed:
             raise HTTPException(status_code=404, detail="unknown terminal")
+
+    @app.post(
+        "/terminals/{terminal_id}/codes",
+        response_model=CodeIssued,
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def issue_code(terminal_id: str) -> CodeIssued:
+        """Mint a one-time rebinding code for a registered terminal.
+
+        The terminal sends the code over UDP, from the same socket that
+        receives the broadcast, to the service registration port within
+        ``ttl`` seconds. The datagram's source IP/port becomes the terminal's
+        new delivery address. A newer code, a manual re-register or a delete
+        voids any code that has not taken effect.
+        """
+
+        try:
+            code, ttl = await forwarder.issue_code(terminal_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="unknown terminal") from None
+        return CodeIssued(
+            code=code,
+            ttl=ttl,
+            registration_port=forwarder.bound_registration_port(),
+            registration_host=resolved.listen_host,
+        )
 
     return app
 
