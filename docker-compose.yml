@@ -1,0 +1,23 @@
+services:
+  forwarder:
+    build: .
+    image: program-forwarder:latest
+    restart: unless-stopped
+    environment:
+      PROGRAM_1_PORT: "50001"
+      PROGRAM_2_PORT: "50002"
+      MAX_PENDING: "100"
+      LISTEN_HOST: "0.0.0.0"
+    ports:
+      - "50001:50001/udp"
+      - "50002:50002/udp"
+      - "8080:8080/tcp"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
